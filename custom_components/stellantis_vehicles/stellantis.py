@@ -9,6 +9,7 @@ import paho.mqtt.client as mqtt
 import json
 from uuid import uuid4
 import asyncio
+import time
 from datetime import ( datetime, timedelta )
 import ssl
 import socket
@@ -196,7 +197,7 @@ class StellantisBase:
         query_params = '&'.join(query_params)
         return self.replace_placeholders(f"{url}?{query_params}", vehicle)
 
-    async def make_http_request(self, url, method='GET', headers=None, params=None, json_data=None, data=None, timeout=60):
+    async def make_http_request(self, url, method='GET', headers=None, params=None, json_data=None, data=None, timeout=60, _401_deadline=None, _401_attempt=0):
         _LOGGER.debug("---------- START make_http_request")
         self.start_session()
         try:
@@ -229,11 +230,27 @@ class StellantisBase:
                     # https://github.com/andreadegiovine/homeassistant-stellantis-vehicles/pull/475
                     raise ComunicationError(error)
                 elif str(resp.status) == "400" and result.get("error", None) == "invalid_grant":
-                    # Token expiration
+                    # Token expiration — definitive signal from the OAuth server
                     raise ConfigEntryAuthFailed(error)
                 elif str(resp.status) == "401":
-                    # Oauth token seem expired, refresh request blocked by server/connection error
-                    raise ComunicationError(error)
+                    if _401_deadline is None:
+                        _401_deadline = time.monotonic() + 3600  # Retry for up to 1 hour
+
+                    delay = min(2 ** _401_attempt, 300)  # 2, 4, 8, ... capped at 300s (5 min)
+                    if time.monotonic() + delay > _401_deadline:
+                        # Exhausted retry time — token is genuinely dead
+                        raise ConfigEntryAuthFailed(error)
+
+                    _LOGGER.warning(
+                        "Received 401 from %s (attempt %d), retrying in %ds. "
+                        "Will keep trying for up to 1 hour before triggering reauth.",
+                        url, _401_attempt + 1, delay
+                    )
+                    await asyncio.sleep(delay)
+                    return await self.make_http_request(
+                        url, method, headers, params, json_data, data, timeout,
+                        _401_deadline=_401_deadline, _401_attempt=_401_attempt + 1
+                    )
                 elif str(resp.status).startswith("50"):
                     # Internal error
                     raise ComunicationError(error)
@@ -265,7 +282,8 @@ class StellantisBase:
             if delay > 0:
                 await asyncio.sleep(delay)
             return await async_func
-        return asyncio.run_coroutine_threadsafe(delayed_execution(), self._hass.loop).result()
+        # Fire-and-forget: do not block the calling thread (Paho MQTT) with .result()
+        asyncio.run_coroutine_threadsafe(delayed_execution(), self._hass.loop)
 
     async def hass_notify(self, translation_key):
         """Create a persistent notification."""
@@ -426,6 +444,10 @@ class StellantisVehicles(StellantisOauth):
 
         self._oauth_token_scheduled = None
         self._mqtt_token_scheduled = None
+        self._oauth_refresh_lock = asyncio.Lock()
+        self._mqtt_refresh_lock = asyncio.Lock()
+        self._mqtt_auth_retry_deadline = None
+        self._mqtt_auth_retry_count = 0
 
     def set_entry(self, entry):
         self._entry = entry
@@ -535,6 +557,12 @@ class StellantisVehicles(StellantisOauth):
         except RateLimitException:
             _LOGGER.warning("Rate limit exceeded, retry after 30 mins or check logs and restart integration")
             next_run = get_datetime() + timedelta(minutes=30)
+        except ConfigEntryAuthFailed:
+            _LOGGER.error("OAuth token refresh failed: refresh token invalidated. Triggering re-authentication.")
+            # Don't reschedule — the entry will reload on successful reauth
+            self._entry.async_start_reauth(self._hass)
+            _LOGGER.debug("---------- END scheduled_oauth_token_refresh")
+            return
         _LOGGER.debug(f"Current time: {get_datetime()}")
         _LOGGER.debug(f"Next refresh: {next_run}")
         next_job = HassJob(self.scheduled_oauth_token_refresh, f"{DOMAIN} refresh oauth token: {next_run}", cancel_on_shutdown=True)
@@ -544,9 +572,10 @@ class StellantisVehicles(StellantisOauth):
     @rate_limit(6, 1800) # 6 per 30 min
     async def refresh_token_request(self):
         _LOGGER.debug("---------- START refresh_token_request")
-        url = self.apply_query_params(OAUTH_TOKEN_URL, OAUTH_REFRESH_TOKEN_QUERY_PARAMS)
-        headers = self.apply_dict_params(OAUTH_TOKEN_HEADERS)
-        token_request = await self.make_http_request(url, 'POST', headers)
+        async with self._oauth_refresh_lock:
+            url = self.apply_query_params(OAUTH_TOKEN_URL, OAUTH_REFRESH_TOKEN_QUERY_PARAMS)
+            headers = self.apply_dict_params(OAUTH_TOKEN_HEADERS)
+            token_request = await self.make_http_request(url, 'POST', headers)
         self.logger_filter.add_custom_value(token_request["access_token"])
         self.logger_filter.add_custom_value(token_request["refresh_token"])
         _LOGGER.debug(url)
@@ -629,7 +658,7 @@ class StellantisVehicles(StellantisOauth):
             last_page_url = vehicle_trips_request["_links"]["last"]["href"]
             page_token = last_page_url.split("pageToken=")[1]
             _LOGGER.debug("---------- END get_vehicle_last_trip")
-            return await self.get_vehicle_last_trip(page_token)
+            return await self.get_vehicle_last_trip(vehicle, page_token=page_token)
         _LOGGER.debug("---------- END get_vehicle_last_trip")
         return vehicle_trips_request
 
@@ -658,15 +687,23 @@ class StellantisVehicles(StellantisOauth):
         try:
             if self._mqtt_token_scheduled is not None or force:
                 self.reset_scheduled_mqtt_token()
-                await self.refresh_mqtt_token_request()
+                async with self._mqtt_refresh_lock:
+                    await self.refresh_mqtt_token_request()
             elif get_datetime() > get_next_run():
-                await self.refresh_mqtt_token_request()
+                async with self._mqtt_refresh_lock:
+                    await self.refresh_mqtt_token_request()
             next_run = get_next_run()
         except ComunicationError:
             next_run = get_datetime() + timedelta(minutes=1)
         except RateLimitException:
             _LOGGER.warning("Rate limit exceeded, retry after 1 day or check logs and restart integration")
             next_run = get_datetime() + timedelta(days=1)
+        except ConfigEntryAuthFailed:
+            self.disable_remote_commands()
+            await self.hass_notify("reconfigure_otp")
+            _LOGGER.error("MQTT authentication token invalidated. To enable remote commands again please reconfigure the integration")
+            _LOGGER.debug("---------- END scheduled_mqtt_token_refresh")
+            return
         except ConfigException:
             self.disable_remote_commands()
             await self.hass_notify("reconfigure_otp")
@@ -739,6 +776,10 @@ class StellantisVehicles(StellantisOauth):
     def _on_mqtt_connect(self, client, userdata, result_code, _):
         _LOGGER.debug("---------- START _on_mqtt_connect")
         _LOGGER.debug(f"Code: {result_code}")
+        if result_code == 0:
+            # Successful MQTT connect — reset auth retry state
+            self._mqtt_auth_retry_deadline = None
+            self._mqtt_auth_retry_count = 0
         try:
             topics = [MQTT_RESP_TOPIC + self.get_config("customer_id") + "/#"]
             for vehicle in self._vehicles:
@@ -755,10 +796,28 @@ class StellantisVehicles(StellantisOauth):
         _LOGGER.debug(f"Code: {result_code} -> {mqtt.error_string(result_code)}")
         try:
             if result_code == 11: # MQTT_ERR_AUTH
+                if self._mqtt_auth_retry_deadline is None:
+                    # First auth failure — set a 1-hour retry window
+                    self._mqtt_auth_retry_deadline = time.monotonic() + 3600
+                    self._mqtt_auth_retry_count = 0
+
+                if time.monotonic() >= self._mqtt_auth_retry_deadline:
+                    # Exhausted retry time — token is genuinely dead
+                    _LOGGER.error("MQTT authentication has been failing for over 1 hour. Disabling remote commands.")
+                    self.do_async(self._disable_mqtt_and_notify())
+                    _LOGGER.debug("---------- END _on_mqtt_disconnect")
+                    return
+
+                self._mqtt_auth_retry_count += 1
                 self.do_async(self.scheduled_mqtt_token_refresh(force=True))
         except:
             pass  # refresh_mqtt_token already logs the exception, and raising would halt the Paho reconnect loop
         _LOGGER.debug("---------- END _on_mqtt_disconnect")
+
+    async def _disable_mqtt_and_notify(self):
+        """Disable remote commands and notify the user after exhausting MQTT auth retries."""
+        self.disable_remote_commands()
+        await self.hass_notify("reconfigure_otp")
 
     def _on_mqtt_subscribe(self, client, userdata, mid, granted_qos):
         _LOGGER.debug("---------- START _on_mqtt_subscribe")
